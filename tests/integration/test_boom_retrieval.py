@@ -3,8 +3,12 @@ from copy import deepcopy
 from dataclasses import replace
 import json
 import math
+from http.client import IncompleteRead
+from urllib.error import URLError
 
 import pytest
+
+from al_pipeline.astronomy.boom import retrieval
 
 from al_pipeline.astronomy.boom.client import BoomAPIError
 from al_pipeline.astronomy.boom.retrieval import (
@@ -276,3 +280,107 @@ def test_targeted_filter_violation_fails_closed():
 def test_invalid_population_settings(mode, fields):
     with pytest.raises(ValueError):
         collect_ztf_alerts(FakeBoom([]), config(), population=mode, product_fields=fields)
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("stage", ["discovery", "products", "pagination"])
+def test_connection_retry_same_request_once(monkeypatch, wrapped, stage):
+    delays = []
+    monkeypatch.setattr(retrieval, "sleep", delays.append)
+    failed = []
+
+    def hook(payload, results):
+        is_product = "$in" in payload["filter"].get("_id", {})
+        is_page = bool(payload.get("sort"))
+        matches = {"discovery": not is_product and not is_page,
+                   "products": is_product, "pagination": is_page}[stage]
+        if matches and not failed:
+            failed.append(deepcopy(payload))
+            if wrapped:
+                try:
+                    raise URLError(ConnectionResetError("private detail"))
+                except URLError as exc:
+                    raise BoomAPIError("Could not connect to the BOOM API.") from exc
+            raise ConnectionResetError("private detail")
+        return results
+
+    client = FakeBoom([alert(i) for i in range(1, 8)], hook)
+    snap = collect_ztf_alerts(client, config())
+    assert len(snap.alerts) == 7
+    assert snap.request_count == len(client.calls)
+    assert delays == [0.5]
+    index = client.calls.index(failed[0])
+    assert client.calls[index + 1] == failed[0]
+
+
+def test_retry_is_collection_wide(monkeypatch):
+    monkeypatch.setattr(retrieval, "sleep", lambda _: None)
+    calls = []
+
+    def hook(payload, results):
+        calls.append(payload)
+        if len(calls) in (1, 3):
+            raise ConnectionAbortedError("private detail")
+        return results
+
+    client = FakeBoom([alert(1)], hook)
+    with pytest.raises(RetrievalError, match="connection interrupted") as exc:
+        collect_ztf_alerts(client, config())
+    assert len(client.calls) == 3
+    assert "private detail" not in str(exc.value)
+
+
+@pytest.mark.parametrize("error,message", [
+    (TimeoutError("private detail"), "client-side timeout"),
+    (json.JSONDecodeError("private detail", "x", 0), "response decoding failed"),
+    (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "private detail"), "response decoding failed"),
+    (IncompleteRead(b"private detail", 1), "response truncated"),
+    (OSError("private detail"), "network failure"),
+    (BoomAPIError("BOOM API returned HTTP 429: private detail"), "HTTP 429"),
+    (BoomAPIError("BOOM API returned HTTP 503: private detail"), "HTTP 503"),
+])
+def test_nonretryable_failures_are_distinct_and_sanitized(error, message):
+    def hook(payload, results):
+        raise error
+    client = FakeBoom([alert(1)], hook)
+    with pytest.raises(RetrievalError, match=message) as exc:
+        collect_ztf_alerts(client, config())
+    assert "private detail" not in str(exc.value)
+    assert len(client.calls) == 1
+
+
+def test_wrapped_client_timeout_is_not_retried():
+    def hook(payload, results):
+        try:
+            raise URLError(TimeoutError("private detail"))
+        except URLError as exc:
+            raise BoomAPIError("Could not connect to the BOOM API.") from exc
+    client = FakeBoom([alert(1)], hook)
+    with pytest.raises(RetrievalError, match="client-side timeout"):
+        collect_ztf_alerts(client, config())
+    assert len(client.calls) == 1
+
+
+@pytest.mark.parametrize("limits,message", [
+    ({"max_requests": 1}, "Request budget exhausted before retry"),
+    ({"max_elapsed_seconds": 0.25}, "Elapsed-time budget exhausted before retry"),
+])
+def test_retry_respects_budgets(monkeypatch, limits, message):
+    monkeypatch.setattr(retrieval, "monotonic", lambda: 0.0)
+    def hook(payload, results):
+        raise ConnectionResetError("private detail")
+    client = FakeBoom([alert(1)], hook)
+    with pytest.raises(RetrievalError, match=message):
+        collect_ztf_alerts(client, config(**limits))
+    assert len(client.calls) == 1
+
+
+def test_http_408_in_product_stage_fails_without_retry():
+    def hook(payload, results):
+        if "$in" in payload["filter"].get("_id", {}):
+            raise BoomAPIError("BOOM API returned HTTP 408: private detail")
+        return results
+    client = FakeBoom([alert(1)], hook)
+    with pytest.raises(RetrievalError, match="HTTP 408"):
+        collect_ztf_alerts(client, config())
+    assert len(client.calls) == 2

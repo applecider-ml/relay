@@ -25,7 +25,8 @@ selection, label state, and capability assessment are separate steps.
   well as detected changes in enrichment-set ID or update timestamp.
 - Server HTTP 408 during identity discovery may trigger subdivision. Other
   API errors, failed pagination, failed product retrieval, malformed responses,
-  and exhausted request/alert/elapsed budgets fail without a returned snapshot.
+  and exhausted request/alert/elapsed budgets fail without a returned snapshot,
+  except for the narrowly bounded connection retry described below.
   The elapsed budget is checked between requests, not an interrupt for a
   running request. Configure the client's transport timeout separately.
 - The default limits (500 identities, 100 product records per batch, 250
@@ -93,3 +94,27 @@ predicate are unknown. A public program ID alone does not certify the public
 visibility of every upstream inference input.
 
 See `boom_cider_products.md` for the diagnostic interpretation boundary.
+
+
+## Transport robustness (Task 2A item 7)
+
+One connection-reset, connection-aborted or broken-pipe failure per **entire
+collection** may be retried, using the identical read-only query after a
+0.5-second delay. A retry counts against the existing request budget and must
+fit the elapsed-time budget before it starts; the elapsed budget is checked
+again on return. No per-page retry allowance is granted. Client-side timeouts,
+HTTP 429/5xx, authentication failures, other network errors and malformed or
+truncated responses are not retried automatically. A server HTTP 408 still
+allows temporal subdivision during identity discovery only. A client-side
+timeout does not establish that server work has stopped, so it does not trigger
+subdivision or retries. Error messages distinguish failure categories without
+exposing response bodies, URLs or credentials. Any unresolved failure prevents
+return of a snapshot. No persisted configuration/schema changes are required;
+request_count includes failed attempts. This is a conservative interim policy,
+not a measured optimum or a guarantee of broker-side resource limits.
+
+A 15-minute live retrieval initially failed with an undifferentiated transport
+or decoding error. Subsequent direct probes and a repeat end-to-end retrieval
+succeeded; the original failure's cause remains unknown. These tests simulate
+failures and do not reproduce that specific event. Larger-scale rate limiting,
+transport observability and scheduling remain future validation work.

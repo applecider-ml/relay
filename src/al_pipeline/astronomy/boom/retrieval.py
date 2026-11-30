@@ -9,13 +9,15 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import hashlib
+from http.client import HTTPException, IncompleteRead
 import json
 import math
 import os
 from pathlib import Path
 import re
-from time import monotonic
+from time import monotonic, sleep
 from typing import Any, Protocol
+from urllib.error import URLError
 from urllib.parse import urlsplit
 
 from .client import BoomAPIError
@@ -33,6 +35,20 @@ class RetrievalError(RuntimeError):
 
 class _QueryTimeout(RetrievalError):
     pass
+
+
+# One retry per entire collection, never one per partition or page.
+_RETRY_DELAY_SECONDS = 0.5
+_RETRYABLE_CONNECTION_ERRORS = (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)
+
+
+def _transport_cause(exc: BaseException) -> BaseException:
+    """Unwrap the existing BoomClient's URLError without exposing its message."""
+    if isinstance(exc, BoomAPIError) and isinstance(exc.__cause__, URLError):
+        exc = exc.__cause__
+    if isinstance(exc, URLError) and isinstance(exc.reason, BaseException):
+        return exc.reason
+    return exc
 
 
 def _json(value: Any) -> str:
@@ -269,16 +285,12 @@ class _Collector:
         self.client, self.config, self.fields = client, config, fields
         self.population = population
         self.requests = self.partitions = self.pages = 0
+        self.retry_used = False
         self.t0 = monotonic()
         self.identities: dict[int, AlertIdentity] = {}
 
     def query(self, filters: dict[str, Any], projection: dict[str, int], limit: int,
               *, sorted_ids: bool = False) -> list[tuple[AlertIdentity, dict[str, Any]]]:
-        if self.requests >= self.config.max_requests:
-            raise RetrievalError("Request budget exhausted; population incomplete.")
-        if monotonic() - self.t0 >= self.config.max_elapsed_seconds:
-            raise RetrievalError("Elapsed-time budget exhausted; population incomplete.")
-        self.requests += 1
         payload: dict[str, Any] = {
             "catalog_name": "ZTF_alerts", "filter": {**filters, "candidate.programid": 1},
             "projection": projection, "limit": limit, "max_time_ms": self.config.max_time_ms,
@@ -287,18 +299,7 @@ class _Collector:
             payload["filter"][_ALPHA_PATH] = {"$exists": True}
         if sorted_ids:
             payload["sort"] = {"_id": 1}
-        try:
-            response = self.client.post("/queries/find", payload)
-        except BoomAPIError as exc:
-            if re.search(r"HTTP 408\b", str(exc)):
-                raise _QueryTimeout("BOOM query timed out.") from None
-            status = re.search(r"HTTP (\d{3})\b", str(exc))
-            detail = f" (HTTP {status.group(1)})" if status else ""
-            raise RetrievalError(f"BOOM request failed{detail}; population incomplete.") from None
-        except (TimeoutError, OSError, ValueError):
-            raise RetrievalError("BOOM transport or response decoding failed.") from None
-        if monotonic() - self.t0 >= self.config.max_elapsed_seconds:
-            raise RetrievalError("Elapsed-time budget exhausted; population incomplete.")
+        response = self._post(payload)
         rows = response.get("data") if isinstance(response, dict) else None
         if not isinstance(rows, list) or len(rows) > limit:
             raise RetrievalError("Unexpected BOOM result shape or limit violation.")
@@ -313,6 +314,60 @@ class _Collector:
             seen.add(identity.candid)
             result.append((identity, row))
         return result
+
+    def _check_elapsed(self) -> None:
+        if monotonic() - self.t0 >= self.config.max_elapsed_seconds:
+            raise RetrievalError("Elapsed-time budget exhausted; population incomplete.")
+
+    def _post(self, payload: dict[str, Any]) -> dict[str, Any]:
+        while True:
+            if self.requests >= self.config.max_requests:
+                raise RetrievalError("Request budget exhausted; population incomplete.")
+            self._check_elapsed()
+            self.requests += 1
+            try:
+                response = self.client.post("/queries/find", payload)
+            except (BoomAPIError, OSError, ValueError, HTTPException) as exc:
+                if isinstance(exc, BoomAPIError):
+                    status = re.match(r"BOOM API returned HTTP (\d{3})\b", str(exc))
+                    if status:
+                        if status.group(1) == "408":
+                            raise _QueryTimeout("BOOM query timed out (HTTP 408).") from None
+                        raise RetrievalError(
+                            f"BOOM request failed (HTTP {status.group(1)}); population incomplete."
+                        ) from None
+                cause = _transport_cause(exc)
+                if isinstance(cause, TimeoutError):
+                    # The server may still be working: don't multiply its load.
+                    message = "BOOM client-side timeout; population incomplete."
+                elif isinstance(cause, (json.JSONDecodeError, UnicodeError, ValueError)):
+                    message = "BOOM response decoding failed; population incomplete."
+                elif isinstance(cause, _RETRYABLE_CONNECTION_ERRORS):
+                    message = "BOOM connection interrupted; population incomplete."
+                    if not self.retry_used:
+                        self.retry_used = True
+                        if self.requests >= self.config.max_requests:
+                            raise RetrievalError(
+                                "Request budget exhausted before retry; population incomplete."
+                            ) from None
+                        if (monotonic() - self.t0 + _RETRY_DELAY_SECONDS
+                                >= self.config.max_elapsed_seconds):
+                            raise RetrievalError(
+                                "Elapsed-time budget exhausted before retry; population incomplete."
+                            ) from None
+                        sleep(_RETRY_DELAY_SECONDS)
+                        continue
+                elif isinstance(cause, IncompleteRead):
+                    message = "BOOM response truncated; population incomplete."
+                elif isinstance(cause, HTTPException):
+                    message = "BOOM HTTP protocol failure; population incomplete."
+                elif isinstance(cause, (OSError, URLError)):
+                    message = "BOOM network failure; population incomplete."
+                else:
+                    message = "BOOM request failed; population incomplete."
+                raise RetrievalError(message) from None
+            self._check_elapsed()
+            return response
 
     def accept(self, identities: list[AlertIdentity]) -> None:
         for identity in identities:
