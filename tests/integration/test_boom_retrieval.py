@@ -8,7 +8,7 @@ import pytest
 
 from al_pipeline.astronomy.boom.client import BoomAPIError
 from al_pipeline.astronomy.boom.retrieval import (
-    RetrievalConfig, RetrievalError, RetrievalSnapshot, collect_ztf_alerts,
+    CIDER_ALPHA_PRESENT, RetrievalConfig, RetrievalError, RetrievalSnapshot, collect_ztf_alerts,
 )
 
 JD = 2461374.7991204
@@ -56,6 +56,10 @@ class FakeBoom:
                 continue
             if "$in" in ids and row["_id"] not in ids["$in"]:
                 continue
+            if filt.get("classifications.applecider_outputs.alpha") == {"$exists": True}:
+                outputs = (row.get("classifications") or {}).get("applecider_outputs")
+                if not isinstance(outputs, dict) or "alpha" not in outputs:
+                    continue
             results.append(deepcopy(row))
         if payload.get("sort") == {"_id": 1}:
             results.sort(key=lambda r: r["_id"])
@@ -234,3 +238,41 @@ def test_persistence_fingerprint_and_exclusive_write(tmp_path):
 def test_bad_config(kwargs):
     with pytest.raises(ValueError):
         config(**kwargs)
+
+
+def test_targeted_population_matches_local_filter_and_persists(tmp_path):
+    rows = [alert(i, products={"applecider_outputs": {"alpha": None}})
+            if i % 2 else alert(i) for i in range(1, 15)]
+    full = collect_ztf_alerts(FakeBoom(rows), config())
+    client = FakeBoom(rows)
+    targeted = collect_ztf_alerts(client, config(), population=CIDER_ALPHA_PRESENT)
+    assert targeted.alerts == tuple(a for a in full.alerts if "applecider_outputs" in a.products)
+    assert all(c["filter"]["classifications.applecider_outputs.alpha"] == {"$exists": True}
+               for c in client.calls)
+    assert targeted.keyset_pages > 0
+    path = tmp_path / "targeted.json"
+    targeted.save(path)
+    assert json.loads(path.read_text())["schema_version"] == 2
+    assert RetrievalSnapshot.load(path) == targeted
+    old = tmp_path / "full.json"
+    full.save(old)
+    assert json.loads(old.read_text())["schema_version"] == 1
+    assert "population" not in json.loads(old.read_text())
+    assert RetrievalSnapshot.load(old) == full
+
+
+def test_targeted_filter_violation_fails_closed():
+    def hook(payload, results):
+        if "$in" in payload["filter"].get("_id", {}):
+            results[0].pop("classifications")
+        return results
+    client = FakeBoom([alert(1, products={"applecider_outputs": {"alpha": {}}})], hook)
+    with pytest.raises(RetrievalError, match="membership changed"):
+        collect_ztf_alerts(client, config(), population=CIDER_ALPHA_PRESENT)
+
+
+@pytest.mark.parametrize("mode,fields", [("wrong", ("applecider_outputs",)),
+                                        (CIDER_ALPHA_PRESENT, ("applecider_fusion",))])
+def test_invalid_population_settings(mode, fields):
+    with pytest.raises(ValueError):
+        collect_ztf_alerts(FakeBoom([]), config(), population=mode, product_fields=fields)

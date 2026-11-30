@@ -85,6 +85,21 @@ _IDENTITY_PROJECTION = {
     "updated_at": 1, "enrichment_set": 1,
 }
 CIDER_PRODUCT_FIELDS = ("applecider_outputs", "applecider_fusion")
+ALL_OBSERVED = "all_observed"
+CIDER_ALPHA_PRESENT = "cider_alpha_present"
+_ALPHA_PATH = "classifications.applecider_outputs.alpha"
+
+
+def _validate_population(population: str, fields: tuple[str, ...]) -> None:
+    if population not in (ALL_OBSERVED, CIDER_ALPHA_PRESENT):
+        raise ValueError("Unknown retrieval population.")
+    if population == CIDER_ALPHA_PRESENT and "applecider_outputs" not in fields:
+        raise ValueError("Targeted retrieval must retain applecider_outputs.")
+
+
+def _has_alpha(products: Mapping[str, Any]) -> bool:
+    outputs = products.get("applecider_outputs")
+    return isinstance(outputs, Mapping) and "alpha" in outputs
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,13 +162,14 @@ class RetrievalSnapshot:
     partition_count: int
     keyset_pages: int
     alerts: tuple[RetrievedAlert, ...]
+    population: str = ALL_OBSERVED
 
     @property
     def object_count(self) -> int:
         return len({a.identity.object_id for a in self.alerts})
 
     def _body(self) -> dict[str, Any]:
-        return {
+        body = {
             "schema_version": 1,
             "kind": "boom_ztf_retrieval",
             "survey": "ZTF",
@@ -172,6 +188,11 @@ class RetrievalSnapshot:
             "alerts": [{"identity": asdict(a.identity), "products": a.products}
                        for a in self.alerts],
         }
+        # Preserve the exact v1 fingerprint for already saved full snapshots.
+        if self.population != ALL_OBSERVED:
+            body["schema_version"] = 2
+            body["population"] = self.population
+        return body
 
     @property
     def snapshot_id(self) -> str:
@@ -197,10 +218,12 @@ class RetrievalSnapshot:
         claimed = body.pop("snapshot_id", None)
         if claimed != hashlib.sha256(_json(body).encode()).hexdigest():
             raise ValueError("Snapshot fingerprint mismatch.")
-        if body.get("schema_version") != 1 or body.get("kind") != "boom_ztf_retrieval":
+        if body.get("schema_version") not in (1, 2) or body.get("kind") != "boom_ztf_retrieval":
             raise ValueError("Unsupported retrieval snapshot schema.")
         config = RetrievalConfig(**body["config"])
         fields = _validate_fields(tuple(body["product_fields"]))
+        population = body.get("population", ALL_OBSERVED)
+        _validate_population(population, fields)
         records = []
         for entry in body["alerts"]:
             i = entry["identity"]
@@ -213,13 +236,15 @@ class RetrievalSnapshot:
             products = entry["products"]
             if not isinstance(products, dict) or not set(products) <= set(fields):
                 raise ValueError("Invalid stored product fields.")
+            if population == CIDER_ALPHA_PRESENT and not _has_alpha(products):
+                raise ValueError("Targeted snapshot contains an alert without alpha field.")
             records.append(RetrievedAlert(identity, _json(products)))
         ids = [r.identity.candid for r in records]
         if ids != sorted(set(ids)) or len(ids) > config.max_alerts:
             raise ValueError("Invalid snapshot alert ordering or count.")
         result = cls(config, _source_url(body["broker_url"]), fields,
                      body["started_at"], body["finished_at"], body["request_count"],
-                     body["partition_count"], body["keyset_pages"], tuple(records))
+                     body["partition_count"], body["keyset_pages"], tuple(records), population)
         if result.snapshot_id != claimed:
             raise ValueError("Unexpected snapshot metadata.")
         return result
@@ -239,8 +264,10 @@ def _check_window(i: AlertIdentity, lo: float, hi: float) -> None:
 
 
 class _Collector:
-    def __init__(self, client: QueryClient, config: RetrievalConfig, fields: tuple[str, ...]):
+    def __init__(self, client: QueryClient, config: RetrievalConfig, fields: tuple[str, ...],
+                 population: str):
         self.client, self.config, self.fields = client, config, fields
+        self.population = population
         self.requests = self.partitions = self.pages = 0
         self.t0 = monotonic()
         self.identities: dict[int, AlertIdentity] = {}
@@ -256,6 +283,8 @@ class _Collector:
             "catalog_name": "ZTF_alerts", "filter": {**filters, "candidate.programid": 1},
             "projection": projection, "limit": limit, "max_time_ms": self.config.max_time_ms,
         }
+        if self.population == CIDER_ALPHA_PRESENT:
+            payload["filter"][_ALPHA_PATH] = {"$exists": True}
         if sorted_ids:
             payload["sort"] = {"_id": 1}
         try:
@@ -372,6 +401,8 @@ class _Collector:
                     products = {}
                 if not isinstance(products, dict):
                     raise RetrievalError("Unexpected classifications container.")
+                if self.population == CIDER_ALPHA_PRESENT and not _has_alpha(products):
+                    raise RetrievalError("Targeted product membership changed or filter violated.")
                 try:
                     raw = _json({f: products[f] for f in self.fields if f in products})
                 except (TypeError, ValueError):
@@ -381,17 +412,19 @@ class _Collector:
 
 
 def collect_ztf_alerts(client: QueryClient, config: RetrievalConfig, *,
-                       product_fields: tuple[str, ...] = CIDER_PRODUCT_FIELDS) -> RetrievalSnapshot:
-    """Collect all observed public alerts, including those without model outputs.
+                       product_fields: tuple[str, ...] = CIDER_PRODUCT_FIELDS,
+                       population: str = ALL_OBSERVED) -> RetrievalSnapshot:
+    """Collect all observed public alerts, or only alerts with a stored alpha field.
 
     Completion means bounded queries exhausted their observed result sets, not
     point-in-time database consistency. Any detected inconsistency fails closed.
     """
     fields = _validate_fields(product_fields)
+    _validate_population(population, fields)
     url = _source_url(client.base_url)
     started = _utc()
-    collector = _Collector(client, config, fields)
+    collector = _Collector(client, config, fields, population)
     collector.discover()
     records = collector.products()
     return RetrievalSnapshot(config, url, fields, started, _utc(), collector.requests,
-                             collector.partitions, collector.pages, records)
+                             collector.partitions, collector.pages, records, population)

@@ -71,3 +71,25 @@ print(len(snapshot.alerts), snapshot.object_count, snapshot.request_count)
 Unit tests use a fake main-API transport and require no credentials or services.
 Live exhaustion, independent population comparison, and scaling measurements
 are separate validation steps.
+
+## Model-product population (Task 2A item 5)
+
+`collect_ztf_alerts(client, config, population=CIDER_ALPHA_PRESENT)` adds the
+server predicate `classifications.applecider_outputs.alpha: {$exists: true}`
+to every discovery, pagination and exact-ID request. The default
+`ALL_OBSERVED` preserves the original all-public-alert diagnostic scope.
+Targeted retrieval requires `applecider_outputs` to be among the requested
+product fields and rejects detected violations of the filter. Missing/null or
+malformed concentrations are not silently interpreted as valid predictions;
+field presence, rather than numerical eligibility, is the population predicate.
+
+Targeted artifacts use schema v2 with an explicit population identifier. Full
+population artifacts retain the exact v1 encoding and fingerprint so existing
+saved snapshots remain usable. Counts and completeness are relative to the
+retrieval predicate. Neither mode is a transactionally consistent read;
+newly matching alerts between requests may not be detected. In targeted mode,
+coverage relative to all observed objects and the latest alert outside the
+predicate are unknown. A public program ID alone does not certify the public
+visibility of every upstream inference input.
+
+See `boom_cider_products.md` for the diagnostic interpretation boundary.
