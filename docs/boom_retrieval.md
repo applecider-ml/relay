@@ -1,0 +1,73 @@
+# Public ZTF alert retrieval
+
+`al_pipeline.astronomy.boom.retrieval` collects a frozen local **retrieval snapshot**
+using the existing authorized main API (`BoomClient.post`). It is not an
+acquisition-ready object-level snapshot. Model validation, representative-alert
+selection, label state, and capability assessment are separate steps.
+
+## Contract
+
+- Read-only `ZTF_alerts` requests always include `candidate.programid = 1`.
+  A public alert alone is not proof of public authorization for every derived
+  product or its inputs. The caller must have appropriate main API access.
+- The scientific observation window is half-open, `[start_jd, end_jd)`.
+  First collect all alert identities, including alerts without predictions.
+- A response shorter than the configured limit exhausts the observed query.
+  Saturated ranges are bisected. In a narrow range where all returned JDs
+  agree, paginate that exact epoch by ascending candid and separately retrieve
+  both remaining ranges. ZTF JDs are binary64 values; `nextafter` gives the
+  first representable value strictly after the isolated epoch. A sufficiently
+  narrow mixed-epoch interval falls back to keyset pagination over the range.
+  A full page is never treated as proof of exhaustion.
+- Fetch explicitly requested classification fields by exact candid in batches.
+  Retain all alerts, including absent products and repeated object IDs. Reject
+  missing, duplicate, unexpected, non-public or changed alert identities, as
+  well as detected changes in enrichment-set ID or update timestamp.
+- Server HTTP 408 during identity discovery may trigger subdivision. Other
+  API errors, failed pagination, failed product retrieval, malformed responses,
+  and exhausted request/alert/elapsed budgets fail without a returned snapshot.
+  The elapsed budget is checked between requests, not an interrupt for a
+  running request. Configure the client's transport timeout separately.
+- The default limits (500 identities, 100 product records per batch, 250
+  requests, 50,000 accepted alerts, 5-second server query budget, 180-second
+  elapsed budget) are provisional, not production performance claims.
+
+## Persistence and limitations
+
+`RetrievalSnapshot.alerts` is a candid-sorted tuple of immutable records. Raw
+product JSON is retained; accessing `products` yields a new decoded mapping.
+`save` writes a new owner-only JSON file on POSIX and refuses to overwrite it.
+`load` checks the schema, stored fields, identity ordering, and SHA-256 digest.
+The digest detects accidental changes, not malicious forgery or authorization.
+Store artifacts outside Git; do not publish actual broker records without
+permission. A file interrupted during writing may be incomplete and will not
+pass loading. No secrets are included in the snapshot.
+
+Retrieval is nontransactional. Completion means the observed bounded queries
+were exhausted, not that all queries shared a point-in-time database view.
+Timestamp comparison is best-effort and cannot detect all changes. Missing
+update metadata is retained as unknown. The enrichment-set stamp does not
+certify the artifact that generated the individual prediction; exact artifact,
+preprocessing and derivation provenance remains unverified. This module does
+not emit readiness or authorization attestations, nor create pending objects.
+A later adapter must validate raw predictions and form a common object-level
+population before acquisition. Model- or campaign-specific filtering is not
+performed here. No BOOM server changes are needed for this module.
+
+## Example
+
+```python
+from al_pipeline.astronomy.boom.client import BoomClient
+from al_pipeline.astronomy.boom.retrieval import RetrievalConfig, collect_ztf_alerts
+
+# Small interval; replace with an authorized observation window.
+jd = 2461374.7991204
+config = RetrievalConfig(jd - 15 / 86400, jd + 15 / 86400)
+snapshot = collect_ztf_alerts(BoomClient(timeout_seconds=30), config)
+print(len(snapshot.alerts), snapshot.object_count, snapshot.request_count)
+# snapshot.save('/private/local/path/retrieval.json')
+```
+
+Unit tests use a fake main-API transport and require no credentials or services.
+Live exhaustion, independent population comparison, and scaling measurements
+are separate validation steps.
