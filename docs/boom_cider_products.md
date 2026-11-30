@@ -1,6 +1,6 @@
 # Stored AppleCiDEr products: diagnostic adapter
 
-Task 2A item 5, initial ZTF `cider_mid / prod8_mid / cider_8class_v1`.
+The supported ZTF model declaration is `cider_mid / prod8_mid / cider_8class_v1`.
 The adapter reads a frozen retrieval snapshot, not the model weights. It
 checks the reported model/taxonomy, exact eight named classes, finite positive
 concentrations, finite total, modality flags, 100-day horizon and at least two
@@ -41,8 +41,8 @@ reproduces the diagnostic preview. Neither digest is an authorization proof.
 
 Reported model/version/taxonomy and the alert-level enrichment stamp do not
 establish the concrete artifact, preprocessing identity, derivation identity,
-or that that artifact actually generated the stored prediction. Set 9 could
-not be resolved using the current account. The expected public LFS hash is not
+or that that artifact actually generated the stored prediction. The required deployment provenance is not
+available through this adapter. The expected public LFS hash is not
 used as verified provenance. The adapter therefore exposes UNVERIFIED runtime
 facts with diagnostic distinct-object coverage; the actual runtime model identity
 remains unset, and the candidate snapshot fact is also UNVERIFIED. The default
@@ -53,22 +53,24 @@ is supplied. A validated provenance provider and promotion to acquisition-ready
 candidates remain explicit follow-on work when evidence is available. No scoring,
 selection, follow-up or pool state changes occur in this adapter.
 
-Targeted mode is a candidate for routine acquisition once its population has
-been independently checked. Its latest-in-scope alert is not necessarily the
-latest alert in BOOM, and it cannot supply all-observed coverage statistics.
+Targeted mode reduces the transferred population to alerts with a stored alpha
+field. Its latest-in-scope alert is not necessarily the latest alert in BOOM,
+and it cannot supply all-observed coverage statistics.
 
-## Required follow-up: Task 3 freshness
+## Freshness requirements for live execution
 
 Before interactive or periodic acquisition is enabled:
 
-- Distinguish latest observed, latest prediction-bearing and
-  latest compatible alert identities.
-- Do not infer observation freshness from targeted retrieval.
-- Introduce explicit, configurable prediction freshness requirements.
+- Distinguish the latest observed, latest prediction-bearing and latest
+  compatible alert identities within explicitly stated scopes.
+- Do not infer observation freshness from targeted retrieval; a newer alert
+  without a prediction may be outside the predicate or observation window.
+- Introduce explicit, configurable observation and prediction freshness
+  requirements, including a policy for unknown freshness.
 - Refresh candidate information before each new acquisition snapshot.
-- Preserve unknown freshness as unknown.
-- Test newer alerts without predictions, delayed enrichment,
+- Regression-test newer alerts without predictions, delayed enrichment,
   re-enrichment and changes between consecutive acquisition runs.
 - Preserve previously frozen snapshots without mutation.
 
-These requirements must be reviewed before Task 3 is closed.
+These are prerequisites for live execution, not guarantees of the diagnostic
+adapter. No age threshold is imposed by the current implementation.

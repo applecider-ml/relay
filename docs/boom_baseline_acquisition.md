@@ -1,6 +1,6 @@
 # BOOM AppleCiDEr diagnostic baseline ranking
 
-Task 2A item 6. This is a read-only execution path for frozen retrieval
+This is a read-only execution path for frozen retrieval
 snapshots. It does not establish production acquisition readiness. It performs
 no live API request, inference, training, oracle access, follow-up or mutation
 of a campaign or broker. The input must already be authorized for local use.
@@ -37,14 +37,16 @@ snapshot/result IDs when full and targeted retrieval scopes differ.
 
 `baseline_policy_registry()` marks only the three implemented integration paths
 IMPLEMENTED, not VALIDATED; the default core registry stays unchanged. Actual
-`baseline_preflight()` consumes the item 5 context. `execute_validated_baseline()`
+`baseline_preflight()` consumes the adapter capability context. `execute_validated_baseline()`
 always fails closed until an authorized validated provider and execution path
 are implemented. No readiness override is supplied. Exact artifact,
 preprocessing and prediction-level provenance remain unverified. Diagnostic
-ranking is not evidence of label availability or training eligibility. Future
-Task 3 freshness requirements apply: latest observation is unknown in targeted
-retrieval; never silently infer it from the latest prediction-bearing alert.
+ranking is not evidence of label availability or training eligibility. Live
+execution requires explicit freshness handling: the latest observation is
+unknown in targeted retrieval; never infer it from the latest prediction-bearing
+alert. See `boom_cider_products.md` for live-execution prerequisites.
 
-Task 2A item 7 must validate actual score/order equivalence on the live-derived
-snapshots and test realistic windows. Performance of the existing core selector
-at larger N is a Task 5 concern; no numerical core change is made here.
+Independent population and numerical checks on live-derived snapshots support
+bounded diagnostic use. They do not establish transactional consistency,
+night-scale performance, or acquisition effectiveness. Larger-scale performance
+of the existing core selector requires separate benchmarking.

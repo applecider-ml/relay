@@ -11,7 +11,7 @@ selection, label state, and capability assessment are separate steps.
   A public alert alone is not proof of public authorization for every derived
   product or its inputs. The caller must have appropriate main API access.
 - The scientific observation window is half-open, `[start_jd, end_jd)`.
-  First collect all alert identities, including alerts without predictions.
+  First collect all matching alert identities within the selected population.
 - A response shorter than the configured limit exhausts the observed query.
   Saturated ranges are bisected. In a narrow range where all returned JDs
   agree, paginate that exact epoch by ascending candid and separately retrieve
@@ -20,7 +20,7 @@ selection, label state, and capability assessment are separate steps.
   narrow mixed-epoch interval falls back to keyset pagination over the range.
   A full page is never treated as proof of exhaustion.
 - Fetch explicitly requested classification fields by exact candid in batches.
-  Retain all alerts, including absent products and repeated object IDs. Reject
+  Retain all matching alerts, including repeated object IDs and absent optional products. Reject
   missing, duplicate, unexpected, non-public or changed alert identities, as
   well as detected changes in enrichment-set ID or update timestamp.
 - Server HTTP 408 during identity discovery may trigger subdivision. Other
@@ -52,8 +52,8 @@ certify the artifact that generated the individual prediction; exact artifact,
 preprocessing and derivation provenance remains unverified. This module does
 not emit readiness or authorization attestations, nor create pending objects.
 A later adapter must validate raw predictions and form a common object-level
-population before acquisition. Model- or campaign-specific filtering is not
-performed here. No BOOM server changes are needed for this module.
+population before acquisition. The optional model-product predicate is not scientific eligibility or
+campaign filtering. No BOOM server changes are needed for this module.
 
 ## Example
 
@@ -62,7 +62,7 @@ from al_pipeline.astronomy.boom.client import BoomClient
 from al_pipeline.astronomy.boom.retrieval import RetrievalConfig, collect_ztf_alerts
 
 # Small interval; replace with an authorized observation window.
-jd = 2461374.7991204
+jd = 2461000.5  # Example observation JD
 config = RetrievalConfig(jd - 15 / 86400, jd + 15 / 86400)
 snapshot = collect_ztf_alerts(BoomClient(timeout_seconds=30), config)
 print(len(snapshot.alerts), snapshot.object_count, snapshot.request_count)
@@ -73,7 +73,7 @@ Unit tests use a fake main-API transport and require no credentials or services.
 Live exhaustion, independent population comparison, and scaling measurements
 are separate validation steps.
 
-## Model-product population (Task 2A item 5)
+## Model-product population
 
 `collect_ztf_alerts(client, config, population=CIDER_ALPHA_PRESENT)` adds the
 server predicate `classifications.applecider_outputs.alpha: {$exists: true}`
@@ -96,7 +96,7 @@ visibility of every upstream inference input.
 See `boom_cider_products.md` for the diagnostic interpretation boundary.
 
 
-## Transport robustness (Task 2A item 7)
+## Transport robustness
 
 One connection-reset, connection-aborted or broken-pipe failure per **entire
 collection** may be retried, using the identical read-only query after a
@@ -113,8 +113,6 @@ return of a snapshot. No persisted configuration/schema changes are required;
 request_count includes failed attempts. This is a conservative interim policy,
 not a measured optimum or a guarantee of broker-side resource limits.
 
-A 15-minute live retrieval initially failed with an undifferentiated transport
-or decoding error. Subsequent direct probes and a repeat end-to-end retrieval
-succeeded; the original failure's cause remains unknown. These tests simulate
-failures and do not reproduce that specific event. Larger-scale rate limiting,
-transport observability and scheduling remain future validation work.
+Transport failure tests use simulated responses. They do not establish
+production failure rates or recovery from every network condition. Larger-scale
+rate limiting, transport observability and scheduling require further validation.
