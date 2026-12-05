@@ -395,6 +395,8 @@ class AcquisitionExecution:
 
 def run_acquisition(request: AcquisitionRequest, *, provider: SnapshotProvider,
                     limits: ExecutionLimits, attempt: AttemptIdentity | None = None,
+                    on_prepared: Callable[[RetrievalSnapshot, CiderCandidatePreview,
+                                           FreshnessReport | None], None] | None = None,
                     ) -> AcquisitionExecution:
     """Execute a bounded frozen diagnostic, never a committed acquisition.
 
@@ -458,6 +460,12 @@ def run_acquisition(request: AcquisitionRequest, *, provider: SnapshotProvider,
         raise ExecutionError("insufficient_candidates",
                              f"Requested budget exceeds diagnostic candidates (N={count}).",
                              report=report, freshness=freshness)
+    if on_prepared is not None:
+        # Trusted service boundary: durable input acceptance precedes scoring.
+        # Waiting for the caller is included in elapsed time, not scoring time.
+        stage = perf_counter()
+        on_prepared(snapshot, preview, freshness)
+        timings["prepared_handoff"] = perf_counter() - stage
     try:
         ranking = _rank_prepared_cider_diagnostic(
             snapshot, preview, policy=request.policy, budget=request.budget,
