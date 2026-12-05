@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 
@@ -50,6 +51,15 @@ def _validate_request(policy: str, budget: int) -> None:
         raise ValueError("Only random, entropy and margin are supported here.")
     if type(budget) is not int or budget <= 0:
         raise ValueError("Budget must be a positive integer.")
+
+
+def _validate_ranking_request(policy: str, budget: int, seed: int | None) -> None:
+    _validate_request(policy, budget)
+    if policy == "random":
+        if type(seed) is not int or seed < 0:
+            raise ValueError("Random ranking requires an explicit nonnegative integer seed.")
+    elif seed is not None:
+        raise ValueError("Only random ranking accepts a seed.")
 
 
 def _preflight(preview: CiderCandidatePreview, policy: str, budget: int) -> CompatibilityReport:
@@ -158,14 +168,22 @@ def rank_cider_diagnostic(snapshot: RetrievalSnapshot, *, policy: str, budget: i
     actual astronomical label status remains unknown. No broker call, oracle,
     training, follow-up or campaign transition is performed.
     """
-    _validate_request(policy, budget)
-    if policy == "random":
-        if type(seed) is not int or seed < 0:
-            raise ValueError("Random ranking requires an explicit nonnegative integer seed.")
-    elif seed is not None:
-        raise ValueError("Only random ranking accepts a seed.")
+    _validate_ranking_request(policy, budget, seed)
 
     preview = build_cider_preview(snapshot)
+    return _rank_prepared_cider_diagnostic(
+        snapshot, preview, policy=policy, budget=budget, seed=seed,
+    )
+
+
+def _rank_prepared_cider_diagnostic(
+    snapshot: RetrievalSnapshot, preview: CiderCandidatePreview, *,
+    policy: str, budget: int, seed: int | None = None,
+    timings: dict[str, float] | None = None,
+) -> DiagnosticRanking:
+    """Rank a preview prepared by the trusted diagnostic adapter, once per run."""
+    started = perf_counter()
+    _validate_ranking_request(policy, budget, seed)
     candidates = preview.candidates
     count = len(candidates)
     if budget > count:
@@ -186,7 +204,14 @@ def rank_cider_diagnostic(snapshot: RetrievalSnapshot, *, policy: str, budget: i
         data = ClassificationPredictions(values=values, output_type="probabilities")
         data.as_probabilities()
     loop = ActiveLearningLoop(scorer=scorer, selector=TopKSelector(), pool=pool)
+    if timings is not None:
+        timings["ranking_preparation"] = perf_counter() - started
+    started = perf_counter()
     selection = loop.query(ids=ids, acquisition_data=data, k=budget)
+    if timings is not None:
+        # The core query currently combines scoring and selection.
+        timings["scoring_and_selection"] = perf_counter() - started
+    started = perf_counter()
     if (len(selection) != budget or len(set(selection.ids)) != budget
             or not np.all(np.isfinite(selection.scores))):
         raise RuntimeError("Invalid baseline selection output.")
@@ -206,5 +231,8 @@ def rank_cider_diagnostic(snapshot: RetrievalSnapshot, *, policy: str, budget: i
         rows.append(RankedObject(rank, c.prediction.identity, i, float(score),
                                  CIDER_CLASS_NAMES[top], raw[top], c.label_status,
                                  c.latest_observed))
-    return DiagnosticRanking(snapshot.snapshot_id, preview.snapshot_id, snapshot.population,
-                             count, policy, budget, seed, report, tuple(rows), np.__version__)
+    result = DiagnosticRanking(snapshot.snapshot_id, preview.snapshot_id, snapshot.population,
+                               count, policy, budget, seed, report, tuple(rows), np.__version__)
+    if timings is not None:
+        timings["ranking_result_assembly"] = perf_counter() - started
+    return result
