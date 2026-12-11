@@ -10,6 +10,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import numpy as np
 
+from al_pipeline.core.advanced_acquisition.class_conditional_gradients import ReferenceConditionedGradients
+
 
 @dataclass
 class FisherBatchInput:
@@ -21,6 +23,8 @@ class FisherBatchInput:
     rank: int = 32
     ridge: float = 1.0
     projection_seed: int = 271828
+    gradient_factors: ReferenceConditionedGradients | None = field(default=None, repr=False)
+    labeled_ids: tuple[str, ...] | None = field(default=None, repr=False)
     _engine: object = field(default=None, init=False, repr=False)
 
     def __post_init__(self):
@@ -40,6 +44,31 @@ class FisherBatchInput:
             raise ValueError('Fisher requires properly normalized multiclass probabilities')
         if not 2 <= self.rank <= 256 or not np.isfinite(self.ridge) or self.ridge <= 0:
             raise ValueError('Invalid Fisher rank/ridge')
+        if self.gradient_factors is not None:
+            pair = self.gradient_factors
+            if not isinstance(pair, ReferenceConditionedGradients):
+                raise TypeError('Expected paired class-conditioned gradient factors')
+            if self.labeled_ids is None or not pair.candidate.include_bias:
+                raise ValueError('Explicit Fisher requires ordered reference IDs and affine bias')
+            self.labeled_ids = tuple(self.labeled_ids)
+            pair.candidate.require_alignment(self.candidate_ids, p, h)
+            pair.reference.require_alignment(self.labeled_ids, lp, lh)
+            self.probabilities, self.embeddings = pair.candidate.probabilities, pair.candidate.features
+            self.labeled_probabilities = pair.reference.probabilities
+            self.labeled_embeddings = pair.reference.features
+        elif self.labeled_ids is not None:
+            raise ValueError('Explicit reference IDs require paired gradient factors')
+
+    @classmethod
+    def from_gradient_factors(cls, pair: ReferenceConditionedGradients, *, rank=32,
+                              ridge=1.0, projection_seed=271828):
+        """Use actual predictive-NLL class factors in the existing Fisher objective."""
+        if not isinstance(pair, ReferenceConditionedGradients):
+            raise TypeError('Expected paired class-conditioned gradient factors')
+        a, b = pair.candidate, pair.reference
+        return cls(a.object_ids, a.probabilities, a.features, b.probabilities, b.features,
+                   rank=rank, ridge=ridge, projection_seed=projection_seed,
+                   gradient_factors=pair, labeled_ids=b.object_ids)
 
     @property
     def engine(self):
@@ -52,7 +81,9 @@ class ProjectedFisherAOptimal:
     """Forward greedy pool-risk A-optimality using Woodbury rank-C updates.
 
     Projected expected Fisher F_i = Z_i.T @ Z_i; each Z_i has C rows,
-    with z_(i,y) = sqrt(p_y) P^T[(e_y-p) ⊗ (h_i,1)].
+    with z_(i,y) = sqrt(p_y) P^T[score_residual_y ⊗ (h_i / RMS,1)].
+    The default score residual is e_y-p; explicit NLL residuals are negated
+    to recover the score gradient. Its sign has no effect on expected Fisher.
     Objective: trace(F_pool_mean @ inverse(ridge I + F_L + F_selected)).
     This is explicitly an approximation in the *fixed* projected gradient space.
     """
@@ -60,6 +91,8 @@ class ProjectedFisherAOptimal:
         self.data = inp
         h = np.vstack((inp.embeddings, inp.labeled_embeddings))
         scale = float(np.sqrt(np.mean(h*h)))
+        if inp.gradient_factors is not None and not np.isfinite(scale):
+            raise ValueError('Nonfinite shared Fisher feature scale')
         if scale == 0:
             scale = 1.0
         features = np.c_[h / scale, np.ones(len(h))]
@@ -69,7 +102,19 @@ class ProjectedFisherAOptimal:
         # Exact projection of each class-conditioned last-layer pseudo-gradient.
         q = np.einsum('nd,cdr->ncr',features,projection,optimize=True)
         p = np.vstack((inp.probabilities,inp.labeled_probabilities))
-        q -= np.einsum('nc,ncr->nr',p,q,optimize=True)[:,None,:]
+        if inp.gradient_factors is None:
+            # Preserve the original softmax path and numerical convention.
+            q -= np.einsum('nc,ncr->nr',p,q,optimize=True)[:,None,:]
+        else:
+            pair = inp.gradient_factors
+            # Recheck at engine construction; do not silently use mutated inputs.
+            pair.candidate.require_alignment(inp.candidate_ids, inp.probabilities, inp.embeddings)
+            pair.reference.require_alignment(inp.labeled_ids, inp.labeled_probabilities,
+                                             inp.labeled_embeddings)
+            residuals = np.concatenate((pair.candidate.residuals, pair.reference.residuals))
+            q = -np.einsum('nyc,ncr->nyr', residuals, q, optimize=True)
+            if not np.isfinite(q).all():
+                raise ValueError('Nonfinite projected explicit Fisher gradients')
         q *= np.sqrt(p)[:,:,None]
         n = len(inp.candidate_ids)
         self.z = q[:n]
@@ -142,4 +187,6 @@ class FisherBatchSelector:
                                         'projection_seed':self.data.projection_seed,
                                         'labeled_anchor_count':len(self.data.labeled_embeddings),
                                         'score_semantics':'dynamic_trace_reduction',
-                                        'full_bait':False})
+                                        'full_bait':False,
+                                        **({'gradient_definition': self.data.gradient_factors.candidate.recipe}
+                                           if self.data.gradient_factors is not None else {})})

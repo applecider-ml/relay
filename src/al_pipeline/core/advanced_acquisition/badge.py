@@ -21,6 +21,7 @@ from al_pipeline.core.advanced_acquisition._common import (
     validate_scores,
     validated_ids,
 )
+from al_pipeline.core.advanced_acquisition.gradient_factors import PseudoLabelGradientFactors
 from al_pipeline.core.pool import Pool
 from al_pipeline.core.scoring.base import Scorer
 from al_pipeline.core.types import ClassificationPredictions, SelectionBatch
@@ -34,6 +35,7 @@ class BadgeInput:
     embeddings: np.ndarray
     candidate_ids: tuple[str, ...]
     include_bias: bool = True
+    gradient_factors: PseudoLabelGradientFactors | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.predictions, ClassificationPredictions):
@@ -48,9 +50,18 @@ class BadgeInput:
             self.candidate_ids, expected_rows=len(features), name="BADGE candidate IDs"
         ))
         object.__setattr__(self, "embeddings", features)
+        if self.gradient_factors is not None:
+            if not isinstance(self.gradient_factors, PseudoLabelGradientFactors):
+                raise TypeError("Expected explicit gradient factors")
+            self.gradient_factors.require_alignment(self.candidate_ids,
+                self.predictions.as_probabilities(), features, include_bias=self.include_bias)
 
     def factors(self) -> tuple[np.ndarray, np.ndarray]:
         """Class residuals and linear-layer inputs, in candidate row order."""
+        if self.gradient_factors is not None:
+            self.gradient_factors.require_alignment(self.candidate_ids,
+                self.predictions.as_probabilities(), self.embeddings, include_bias=self.include_bias)
+            return self.gradient_factors.factors()
         probabilities = np.asarray(self.predictions.as_probabilities(), dtype=np.float64)
         residuals = probabilities.copy()
         residuals[np.arange(len(residuals)), np.argmax(residuals, axis=1)] -= 1.0

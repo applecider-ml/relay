@@ -17,6 +17,7 @@ import heapq
 
 import numpy as np
 
+from al_pipeline.core.advanced_acquisition.gradient_factors import PseudoLabelGradientFactors
 from al_pipeline.core.types import SelectionBatch
 
 POLICIES = ("similar_fl", "similar_flcg", "similar_flqmi_rare")
@@ -62,12 +63,20 @@ class SimilarInput:
     reference_labels: tuple[str, ...] = ()
     rare_classes: tuple[str, ...] = ()
     policy: str = "similar_fl"
+    candidate_gradient_factors: PseudoLabelGradientFactors | None = None
 
     def __post_init__(self):
         self.candidate_ids = tuple(self.candidate_ids)
         self.reference_ids = tuple(self.reference_ids)
         self.reference_labels = tuple(self.reference_labels)
         self.rare_classes = tuple(self.rare_classes)
+        if self.candidate_gradient_factors is not None:
+            if self.policy != 'similar_fl':
+                raise ValueError("Explicit reference-aware gradients deferred to Task 2D.4")
+            if not isinstance(self.candidate_gradient_factors, PseudoLabelGradientFactors):
+                raise TypeError("Expected explicit gradient factors")
+            self.candidate_gradient_factors.require_alignment(self.candidate_ids,
+                self.candidate_probabilities, self.candidate_embeddings, include_bias=True)
         if self.policy not in POLICIES:
             raise ValueError(f"Unknown SIMILAR variant: {self.policy}")
         if not self.candidate_ids or len(set(self.candidate_ids)) != len(self.candidate_ids):
@@ -93,6 +102,11 @@ class SimilarInput:
                     raise ValueError("Rare query set is empty")
 
     def build(self):
+        if self.candidate_gradient_factors is not None:
+            self.candidate_gradient_factors.require_alignment(self.candidate_ids,
+                self.candidate_probabilities, self.candidate_embeddings, include_bias=True)
+            u = self.candidate_gradient_factors.normalized_factors()
+            return _kernel(u, u), None
         u = _factors(self.candidate_probabilities, self.candidate_embeddings)
         if self.policy == 'similar_fl':
             return _kernel(u, u), None
