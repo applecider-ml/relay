@@ -18,8 +18,8 @@ from typing import Sequence
 
 import numpy as np
 
+from al_pipeline.core.advanced_acquisition.class_conditional_gradients import ReferenceConditionedGradients
 from al_pipeline.core.advanced_acquisition.fisher_batch import FisherBatchInput
-from al_pipeline.core.batch_selection import DiversitySelector
 from al_pipeline.core.experiments.batch_policy import BatchAcquisitionConfig
 from al_pipeline.core.scoring.class_balanced import ClassBalancedInput
 from al_pipeline.core.scoring.entropy import EntropyScorer
@@ -47,11 +47,12 @@ def select_mixed_batch(
     predictions: ClassificationPredictions,
     embeddings: np.ndarray,
     confirmed_counts: Sequence[int],
-    labeled_probabilities: np.ndarray,
-    labeled_embeddings: np.ndarray,
+    labeled_probabilities: np.ndarray | None = None,
+    labeled_embeddings: np.ndarray | None = None,
     arm_assignments: Sequence[str],
     exploration_rng: np.random.Generator,
     batch_policy: BatchAcquisitionConfig | None = None,
+    gradient_factors: ReferenceConditionedGradients | None = None,
 ) -> SelectionBatch:
     """Execute an externally chosen arm sequence without labels or retraining.
 
@@ -60,7 +61,8 @@ def select_mixed_batch(
     the balanced-exploration quota can be determined before interleaving.
 
     Fisher A-optimal information is updated after *every* selected object,
-    including ones obtained using another arm, because they all enter L_t.
+    including ones obtained using another arm, as a within-batch expected-information update.
+    This is not a confirmed label, membership change, or controller feedback.
     """
     ids = tuple(object_ids)
     arms = tuple(arm_assignments)
@@ -77,12 +79,21 @@ def select_mixed_batch(
         raise ValueError("Candidate predictions, embeddings, and IDs do not align")
     if feats.shape[1] == 0 or not np.isfinite(feats).all():
         raise ValueError("Candidate embeddings must be finite and nonempty")
+    # Geometry is used only for diversity. Explicit Fisher factors carry the
+    # actual affine inputs, which need not share the geometric dimension.
+    if gradient_factors is not None:
+        if not isinstance(gradient_factors, ReferenceConditionedGradients):
+            raise TypeError("Expected paired class-conditioned gradients")
+        if labeled_probabilities is not None or labeled_embeddings is not None:
+            raise ValueError("Explicit gradients cannot be mixed with legacy Fisher arrays")
+        candidate = gradient_factors.candidate
+        if (candidate.object_ids != ids or not np.array_equal(candidate.probabilities, probs)
+                or not candidate.include_bias):
+            raise ValueError("Explicit Fisher factors do not align with mixed candidates")
     policy = batch_policy or BatchAcquisitionConfig()
     counts = np.asarray(confirmed_counts)
     if counts.shape != (probs.shape[1],):
         raise ValueError("Confirmed counts must match the classifier class order")
-    from al_pipeline.core.scoring.class_balanced import ClassBalancedEntropyScorer
-
     entropy = EntropyScorer().score(predictions)
     balanced = policy.make_scorer().score(
         ClassBalancedInput(predictions=predictions, labeled_counts=counts)
@@ -130,16 +141,21 @@ def select_mixed_batch(
     fisher_engine = None
     inverse = None
     if allocations["fisher_batch"]:
-        fisher_input = FisherBatchInput(
-            candidate_ids=ids,
-            probabilities=probs,
-            embeddings=feats,
-            labeled_probabilities=np.asarray(labeled_probabilities),
-            labeled_embeddings=np.asarray(labeled_embeddings),
-            rank=32,
-            ridge=1.0,
-            projection_seed=271828,
-        )
+        if gradient_factors is not None:
+            fisher_input = FisherBatchInput.from_gradient_factors(
+                gradient_factors, rank=32, ridge=1.0, projection_seed=271828,
+            )
+        else:
+            fisher_input = FisherBatchInput(
+                candidate_ids=ids,
+                probabilities=probs,
+                embeddings=feats,
+                labeled_probabilities=np.asarray(labeled_probabilities),
+                labeled_embeddings=np.asarray(labeled_embeddings),
+                rank=32,
+                ridge=1.0,
+                projection_seed=271828,
+            )
         fisher_engine = fisher_input.engine
         inverse = fisher_engine.inverse.copy()
 
@@ -227,5 +243,8 @@ def select_mixed_batch(
             "balanced_exploration_quota": n_explore,
             "balanced_exploration_fallbacks": exploration_fallbacks,
             "fisher_updates_include_all_selected_objects": True,
+            **({"fisher_gradient_recipe": gradient_factors.candidate.recipe,
+                "fisher_feature_source": "explicit_affine_inputs"}
+               if gradient_factors is not None else {}),
         },
     )
