@@ -6,6 +6,8 @@ A preflight report is only as reliable as the facts supplied for its snapshot.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import replace
 from itertools import product
 
 from al_pipeline.core.capabilities.policies import DEFAULT_POLICY_REGISTRY, PolicyRegistry
@@ -106,6 +108,7 @@ def _model_issues(
 
 def _fact_issues(
     requirement: Requirement, fact: CapabilityAvailability, context: CapabilityContext,
+    product_model_identities: Mapping[Capability, ModelIdentity] | None = None,
 ) -> list[CompatibilityIssue]:
     cap = requirement.capability
     constraints = requirement.constraints
@@ -127,7 +130,23 @@ def _fact_issues(
                 IssueReason.INCOMPATIBLE_TAXONOMY,
             )
     if Constraint.SAME_MODEL in constraints:
-        issues += _model_issues(provenance.model, context.model_identity, cap)
+        if product_model_identities is None:
+            issues += _model_issues(provenance.model, context.model_identity, cap)
+        else:
+            expected = product_model_identities.get(cap)
+            if expected is None or expected.derivation_id is None:
+                issues.append(_issue(IssueReason.UNKNOWN_PROVENANCE, cap, "product model/derivation"))
+            else:
+                issues += _model_issues(provenance.model, expected, cap)
+                # Explicit recipes remain tied to the independently resolved model.
+                base = context.model_identity
+                issues += _model_issues(expected, None if base is None else replace(base, derivation_id=None), cap)
+                if expected.artifact_id is not None:
+                    issues += _compare(provenance.model.artifact_id if provenance.model else None,
+                                       expected.artifact_id, cap, "product artifact")
+                if expected.artifact_version is not None:
+                    issues += _compare(provenance.model.artifact_version if provenance.model else None,
+                                       expected.artifact_version, cap, "product artifact version")
     if Constraint.OBSERVATION_ALIGNMENT in constraints:
         if preflight or context.snapshot_id is not None:
             issues += _compare(provenance.snapshot_id, context.snapshot_id, cap, "snapshot")
@@ -186,6 +205,7 @@ def _pair_issues(
     requirements: tuple[Requirement, ...],
     selected: dict[Capability, CapabilityAvailability],
     preflight: bool,
+    strict_product_models: bool = False,
 ) -> list[CompatibilityIssue]:
     issues = []
     for requirement in requirements:
@@ -202,6 +222,8 @@ def _pair_issues(
             issues += _compare(rp.representation_id,
                                candidate.provenance.representation_id if candidate and candidate.provenance else None,
                                cap, "candidate/reference representation")
+            if strict_product_models:
+                issues += _model_issues(rp.model, candidate.provenance.model if candidate.provenance else None, cap)
         if Constraint.SAME_GRADIENT_DEFINITION in constraints:
             peer = {
                 DatasetCapability.REFERENCE_PSEUDO_LABEL_GRADIENTS: ModelProduct.PSEUDO_LABEL_GRADIENTS,
@@ -213,6 +235,8 @@ def _pair_issues(
             cp = candidate.provenance if candidate and candidate.provenance else ProductProvenance()
             issues += _compare(rp.gradient_definition, cp.gradient_definition, cap, "gradient definition")
             issues += _compare(rp.representation_id, cp.representation_id, cap, "gradient head space")
+            if strict_product_models:
+                issues += _model_issues(rp.model, cp.model, cap)
     # Products consumed jointly must describe the same reference rows. Counts
     # may cover a larger confirmed population and initial counts are separate.
     for left, right in (
@@ -236,8 +260,12 @@ def assess_compatibility(
     context: CapabilityContext,
     *,
     registry: PolicyRegistry = DEFAULT_POLICY_REGISTRY,
+    product_model_identities: Mapping[Capability, ModelIdentity] | None = None,
 ) -> CompatibilityReport:
     """Evaluate the requested policy without retrieving products or executing it.
+
+    Explicit product_model_identities bind independent derivations per capability;
+    omitted identities do not fall back to the common model.
 
     Available products are preferred to computation. Alternative sources are
     considered together so a stale cached representation cannot mask a valid
@@ -247,6 +275,17 @@ def assess_compatibility(
     if not isinstance(context, CapabilityContext):
         raise TypeError("Expected CapabilityContext.")
     requirements = registry.resolve_requirements(policy_id)
+    # None preserves the legacy single-model contract. An explicitly supplied
+    # mapping never falls back to that contract for an omitted requirement.
+    if product_model_identities is not None:
+        if not isinstance(product_model_identities, Mapping):
+            raise TypeError("Expected product model identity mapping.")
+        product_model_identities = dict(product_model_identities)
+        allowed = {r.capability for r in requirements if Constraint.SAME_MODEL in r.constraints}
+        if any(cap not in allowed or not isinstance(cap, (ModelProduct, DatasetCapability))
+               or not isinstance(model, ModelIdentity)
+               for cap, model in product_model_identities.items()):
+            raise ValueError("Invalid product model identity mapping.")
     issues = []
     seen: set[str] = set()
     incompatible = False
@@ -312,7 +351,7 @@ def assess_compatibility(
                 failures.append(_issue(fact.reason, cap, fact.source.value))
                 source_mismatches.append(fact.reason in _INCOMPATIBLE)
                 continue
-            errors = _fact_issues(requirement, fact, context)
+            errors = _fact_issues(requirement, fact, context, product_model_identities)
             if errors:
                 failures.extend(errors)
                 source_mismatches.append(any(i.reason in _INCOMPATIBLE for i in errors))
@@ -354,7 +393,7 @@ def assess_compatibility(
             cost = sum(f.state == AvailabilityState.COMPUTABLE for f in combination)
             if best_cost is not None and cost >= best_cost:
                 continue
-            errors = _pair_issues(requirements, selected, preflight)
+            errors = _pair_issues(requirements, selected, preflight, product_model_identities is not None)
             if errors:
                 pair_failures.extend(errors)
                 pair_mismatches.append(any(i.reason in _INCOMPATIBLE for i in errors))
